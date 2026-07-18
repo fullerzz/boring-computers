@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config holds all runtime configuration for boringd. Values come from env with
@@ -98,16 +99,21 @@ type Config struct {
 	InferenceMaxTokens  int    // hard cap on max_tokens per request (cost guard)
 	InferenceRatePerMin int    // per-IP requests/min (cost guard)
 
-	// Global daily circuit breakers on the shared Anthropic key (0 disables).
+	// Global daily circuit breakers for built-in agents and inference (0 disables).
 	DailyAgentMax int // agent runs (computer-use + terminal) per UTC day
 	DailyInferMax int // inference requests per UTC day
 
-	// Computer-use agent: an AI driving the GUI desktop, streamed to the browser.
-	// AnthropicKey also backs the gateway's Claude path.
-	AnthropicKey       string // BORING_ANTHROPIC_KEY; empty disables the agent
-	AgentModel         string // model id (default claude-opus-4-8)
+	// Built-in shell and computer-use agents, streamed to the browser. The
+	// inference gateway's Claude path continues to use AnthropicKey directly.
+	AnthropicKey       string // BORING_ANTHROPIC_KEY
+	AgentProvider      string // auto, anthropic, or codex (default auto)
+	AgentModel         string // optional model override; Codex uses its configured default when blank
 	AgentMaxSteps      int    // hard cap on model turns per run (cost guard)
 	AgentMaxConcurrent int    // hard cap on simultaneous agent runs (cost guard)
+	CodexBin           string // Codex CLI binary
+	CodexHome          string // dedicated Codex auth/config directory
+	CodexWorkDir       string // empty host workspace used for app-server threads
+	CodexUser          string // unprivileged OS account used to launch Codex
 
 	// Jailer: run firecracker chrooted + unprivileged (defense-in-depth).
 	JailerEnable bool
@@ -167,9 +173,14 @@ func LoadConfig() Config {
 		DailyAgentMax:       envInt("BORING_DAILY_AGENT_MAX", 200),
 		DailyInferMax:       envInt("BORING_DAILY_INFER_MAX", 3000),
 		AnthropicKey:        os.Getenv("BORING_ANTHROPIC_KEY"),
-		AgentModel:          envStr("BORING_AGENT_MODEL", "claude-opus-4-8"),
+		AgentProvider:       envStr("BORING_AGENT_PROVIDER", "auto"),
+		AgentModel:          os.Getenv("BORING_AGENT_MODEL"),
 		AgentMaxSteps:       envInt("BORING_AGENT_MAX_STEPS", 30),
 		AgentMaxConcurrent:  envInt("BORING_AGENT_MAX_CONCURRENT", 2),
+		CodexBin:            envStr("BORING_CODEX_BIN", "/usr/local/bin/codex"),
+		CodexHome:           envStr("BORING_CODEX_HOME", "/var/lib/boring/codex"),
+		CodexWorkDir:        envStr("BORING_CODEX_WORKDIR", "/var/lib/boring/codex-work"),
+		CodexUser:           envStr("BORING_CODEX_USER", "boring-codex"),
 		JailerEnable:        os.Getenv("BORING_JAILER") == "1",
 		JailerBin:           envStr("BORING_JAILER_BIN", "/opt/boring/bin/jailer"),
 		JailerUID:           envInt("BORING_JAILER_UID", 30000),
@@ -178,6 +189,10 @@ func LoadConfig() Config {
 	}
 	if c.MaxMachines < 1 {
 		c.MaxMachines = 1
+	}
+	c.AgentProvider = strings.ToLower(strings.TrimSpace(c.AgentProvider))
+	if c.AgentModel == "" && (c.AgentProvider == "anthropic" || (c.AgentProvider == "auto" && c.AnthropicKey != "")) {
+		c.AgentModel = "claude-opus-4-8"
 	}
 	return c
 }

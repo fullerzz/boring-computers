@@ -6,12 +6,18 @@
 # Provider-agnostic: works on any such box you can root-SSH into (Latitude,
 # Hetzner, a bare-metal, a nested-virt VM, …). Idempotent — safe to re-run.
 #
+#   BORING_AGENT_PROVIDER=codex BIND_LOCALHOST=1 ./infra/setup.sh root@YOUR_BOX_IP
 #   BORING_ANTHROPIC_KEY=sk-ant-... ./infra/setup.sh root@YOUR_BOX_IP
 #
 # Options (env vars):
-#   BORING_ANTHROPIC_KEY   powers the AI agents + inference gateway (recommended)
+#   BORING_AGENT_PROVIDER  auto (default), anthropic, or codex. Explicit codex
+#                          installs the host CLI and authenticates it with ChatGPT
+#   BORING_AGENT_MODEL     optional provider-specific model override
+#   BORING_CODEX_AUTH_FILE seed first-time Codex auth from an existing auth.json
+#   BORING_ANTHROPIC_KEY   powers Anthropic-selected agents + inference gateway
 #   BORING_TOKEN           require this bearer token on /v1/* (recommended if the
 #                          endpoint is public; omit only behind an SSH tunnel)
+#   BORING_CORS_ORIGIN     browser origin allowed to call a public boringd
 #   BORING_S3_ENDPOINT     S3 host for persistent volumes (+ _KEY/_SECRET/_BUCKET/
 #                          _REGION/_SSL) — optional; omit to disable storage
 #   SKIP_DESKTOP=1         skip the ~8-min desktop image build (browser + agents)
@@ -26,13 +32,33 @@ if [[ -z "${TARGET}" || "${TARGET}" == "-h" || "${TARGET}" == "--help" ]]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SSH=(ssh -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "${TARGET}")
+SSH_OPTS=(-o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new)
+SSH=(ssh "${SSH_OPTS[@]}" "${TARGET}")
 GO_VERSION="1.25.0"
+AGENT_PROVIDER="${BORING_AGENT_PROVIDER:-auto}"
+CODEX_BIN="/usr/local/bin/codex"
+CODEX_HOME="/var/lib/boring/codex"
+CODEX_WORKDIR="/var/lib/boring/codex-work"
+CODEX_USER="boring-codex"
 
 log() { printf '\033[1;34m[setup]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[setup:error]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # --- 0. preflight ------------------------------------------------------------
+case "${AGENT_PROVIDER}" in
+	auto | anthropic | codex) : ;;
+	*) die "BORING_AGENT_PROVIDER must be auto, anthropic, or codex" ;;
+esac
+if [[ -n "${BORING_CODEX_AUTH_FILE:-}" && "${AGENT_PROVIDER}" != "codex" ]]; then
+	die "BORING_CODEX_AUTH_FILE requires BORING_AGENT_PROVIDER=codex"
+fi
+if [[ -n "${BORING_CODEX_AUTH_FILE:-}" && ! -f "${BORING_CODEX_AUTH_FILE}" ]]; then
+	die "BORING_CODEX_AUTH_FILE does not exist: ${BORING_CODEX_AUTH_FILE}"
+fi
+if [[ "${AGENT_PROVIDER}" == "codex" && -z "${BORING_TOKEN:-}" && "${BIND_LOCALHOST:-}" != "1" ]]; then
+	die "Codex subscription auth requires BORING_TOKEN or BIND_LOCALHOST=1"
+fi
+
 log "Preflight on ${TARGET}…"
 "${SSH[@]}" 'true' || die "can't SSH to ${TARGET}"
 eval "$("${SSH[@]}" 'echo ARCH=$(uname -m) KVM=$([ -e /dev/kvm ] && echo yes || echo no) ID=$(. /etc/os-release; echo $VERSION_ID)')"
@@ -66,6 +92,27 @@ EOF
 # --- 3. bootstrap: firecracker, jailer, kernel, base rootfs ------------------
 log "Bootstrap (firecracker + jailer + kernel + base rootfs)…"
 "${SSH[@]}" 'bash /root/infra/bootstrap.sh'
+
+if [[ "${AGENT_PROVIDER}" == "codex" ]]; then
+	log "Installing the host Codex CLI…"
+	"${SSH[@]}" 'bash /root/infra/install-codex.sh'
+
+	if "${SSH[@]}" "test -s ${CODEX_HOME}/auth.json"; then
+		log "Keeping the existing host Codex login."
+	elif [[ -n "${BORING_CODEX_AUTH_FILE:-}" ]]; then
+		log "Seeding the first host Codex login (secret not printed)…"
+		"${SSH[@]}" "tmp=\$(mktemp); trap 'rm -f \"\${tmp}\"' EXIT; cat > \"\${tmp}\"; install -o ${CODEX_USER} -g ${CODEX_USER} -m0600 \"\${tmp}\" ${CODEX_HOME}/auth.json" \
+			< "${BORING_CODEX_AUTH_FILE}"
+	else
+		log "First-time Codex login: open the displayed URL and enter its device code."
+		ssh "${SSH_OPTS[@]}" -t "${TARGET}" \
+			"runuser --user ${CODEX_USER} -- env HOME=${CODEX_HOME} CODEX_HOME=${CODEX_HOME} ${CODEX_BIN} login --device-auth"
+	fi
+	"${SSH[@]}" "test -s ${CODEX_HOME}/auth.json" || die "Codex login did not create ${CODEX_HOME}/auth.json"
+	"${SSH[@]}" \
+		"runuser --user ${CODEX_USER} -- env HOME=${CODEX_HOME} CODEX_HOME=${CODEX_HOME} ${CODEX_BIN} login status" || \
+		die "Codex login validation failed; authenticate ${CODEX_USER} again"
+fi
 
 # --- 4. build the guest images + snapshot ------------------------------------
 log "Building base rootfs (python + node + claude)…"
@@ -107,6 +154,13 @@ BORING_ALLOW_PERSISTENT=${ALLOW_PERSISTENT}
 BORING_JAILER=1
 BORING_NET=1
 BORING_TOKEN=${BORING_TOKEN:-}
+BORING_CORS_ORIGIN=${BORING_CORS_ORIGIN:-}
+BORING_AGENT_PROVIDER=${AGENT_PROVIDER}
+BORING_AGENT_MODEL=${BORING_AGENT_MODEL:-}
+BORING_CODEX_BIN=${CODEX_BIN}
+BORING_CODEX_HOME=${CODEX_HOME}
+BORING_CODEX_WORKDIR=${CODEX_WORKDIR}
+BORING_CODEX_USER=${CODEX_USER}
 BORING_ANTHROPIC_KEY=${BORING_ANTHROPIC_KEY:-}
 BORING_OPENROUTER_KEY=${BORING_OPENROUTER_KEY:-}
 BORING_S3_ENDPOINT=${BORING_S3_ENDPOINT:-}

@@ -7,7 +7,7 @@
 Each one is a real [Firecracker](https://firecracker-microvm.github.io/) microVM —
 a full machine with its own kernel — that boots in milliseconds, does its thing,
 and self-destructs when it's done (or stays up as long as you want).
-**Open source (Apache-2.0), self-hosted with your own keys.**
+**Open source (Apache-2.0), self-hosted with your own keys or Codex subscription.**
 [boringcomputers.com](https://boringcomputers.com) is a showcase; you run the real
 thing yourself.
 
@@ -51,8 +51,12 @@ command turns it into a running boringd:
 git clone https://github.com/michaelshimeles/boring-computers
 cd boring-computers && npm install
 
-# set it up on your box (installs Firecracker, builds the images, runs boringd)
-BORING_ANTHROPIC_KEY=sk-ant-...  ./infra/setup.sh root@YOUR_BOX_IP
+# Use your ChatGPT/Codex subscription for the built-in agents. The setup
+# installs Codex on the host and prompts for a device login on first run.
+BORING_AGENT_PROVIDER=codex BIND_LOCALHOST=1 ./infra/setup.sh root@YOUR_BOX_IP
+
+# Or keep using an Anthropic API key.
+BORING_ANTHROPIC_KEY=sk-ant-... ./infra/setup.sh root@YOUR_BOX_IP
 ```
 
 Don't have a box? If you use [Latitude.sh](https://latitude.sh),
@@ -65,25 +69,37 @@ microVMs boot on your laptop (a shell restores from snapshot in ~5 ms):
 
 ```sh
 brew install lima
-BORING_ANTHROPIC_KEY=sk-ant-...  ./infra/local/setup-local.sh
+BORING_AGENT_PROVIDER=codex ./infra/local/setup-local.sh
 # boringd is now at http://localhost:8088 — details in infra/local/README.md
 ```
 
 (Windows 11 via WSL2 is designed but not yet wired up — see
 [`infra/local/README.md`](infra/local/README.md).)
 
-Then run the site against it:
+Then run the site through the development proxy. This keeps the daemon token on
+the server side and works for both HTTP and WebSocket requests:
 
 ```sh
 # apps/web/.env
-PUBLIC_BORING_URL=http://YOUR_BOX_IP:8080   # or a tunnel — see apps/web/.env.example
+BORING_URL=http://localhost:8080   # use :8088 for the Mac/Lima setup
+BORING_TOKEN=...                   # when setup configured or generated one
 npm run dev -w web
 ```
 
-`setup.sh` options (env): `BORING_TOKEN` (require auth), `BORING_S3_*`
-(persistent volumes), `BIND_LOCALHOST=1` (reach it only via SSH tunnel — most
-private), `SKIP_DESKTOP=1` (skip the ~8-min desktop image). Full REST + WebSocket
-API in the [docs](https://boringcomputers.com/docs).
+For a deployed site, `PUBLIC_BORING_URL=https://boringd.example.com` makes the
+browser connect directly. That mode needs HTTPS/WSS and a matching
+`BORING_CORS_ORIGIN`; a token-protected daemon must sit behind an authenticating
+HTTP + WebSocket reverse proxy because no daemon secret is shipped to browsers.
+
+`setup.sh` options (env): `BORING_AGENT_PROVIDER=auto|codex|anthropic`,
+`BORING_AGENT_MODEL` (optional model override), `BORING_CODEX_AUTH_FILE` (seed a
+headless host from an existing Codex login), `BORING_TOKEN` (require auth),
+`BORING_CORS_ORIGIN` (direct browser deployments), `BORING_S3_*` (persistent
+volumes), `BIND_LOCALHOST=1` (reach it only via SSH tunnel — most private), and
+`SKIP_DESKTOP=1` (skip the ~8-min desktop image).
+Codex subscription auth powers only the built-in shell and computer-use agents;
+the OpenAI-compatible inference gateway still uses Anthropic/OpenRouter API
+keys. Full REST + WebSocket API in the [docs](https://boringcomputers.com/docs).
 
 **From any AI** — an MCP server
 ([`boring-computers-mcp`](packages/mcp)) lets Claude Desktop, Cursor, and other
@@ -91,13 +107,16 @@ agents spin up and drive your computers as a tool:
 
 ```json
 {
-	"mcpServers": {
-		"boring-computers": {
-			"command": "npx",
-			"args": ["-y", "boring-computers-mcp"],
-			"env": { "BORING_URL": "http://localhost:8080" }
-		}
-	}
+  "mcpServers": {
+    "boring-computers": {
+      "command": "npx",
+      "args": ["-y", "boring-computers-mcp"],
+      "env": {
+        "BORING_URL": "http://localhost:8080",
+        "BORING_TOKEN": "same-token-as-boringd"
+      }
+    }
+  }
 }
 ```
 

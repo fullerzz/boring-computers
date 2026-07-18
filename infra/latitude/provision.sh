@@ -54,6 +54,7 @@ done
 log "Ready: ${HOST} = ${IP} (server ${ID})."
 echo
 echo "Next — set it up (from the repo root):"
-echo "  BORING_ANTHROPIC_KEY=sk-ant-... ./infra/setup.sh root@${IP}"
+echo "  BORING_AGENT_PROVIDER=codex BIND_LOCALHOST=1 ./infra/setup.sh root@${IP}"
+echo "  # Or: BORING_ANTHROPIC_KEY=sk-ant-... ./infra/setup.sh root@${IP}"
 echo
 echo "To delete it later (stops billing): ./infra/latitude/teardown.sh  (server_id ${ID})"

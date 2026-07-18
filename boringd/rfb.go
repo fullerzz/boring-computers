@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -269,8 +270,11 @@ func (c *rfbClient) Scroll(x, y int, dir string, amount int) error {
 
 // Type sends each rune as a key press/release. X11 Latin-1 keysyms equal the
 // code point for printable ASCII, and x11vnc applies modifiers as needed.
-func (c *rfbClient) Type(s string) error {
+func (c *rfbClient) Type(ctx context.Context, s string) error {
 	for _, r := range s {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ks := uint32(r)
 		if err := c.keyEvent(true, ks); err != nil {
 			return err

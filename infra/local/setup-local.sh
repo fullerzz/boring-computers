@@ -4,27 +4,46 @@
 # Mac, inside a Lima nested-virt Linux VM (which is where /dev/kvm lives).
 #
 # From the repo root on your Mac:
-#   BORING_ANTHROPIC_KEY=sk-ant-...  ./infra/local/setup-local.sh
+#   BORING_AGENT_PROVIDER=codex ./infra/local/setup-local.sh
+#   BORING_ANTHROPIC_KEY=sk-ant-... ./infra/local/setup-local.sh
 #
 # What it does: ensures the Lima VM, cross-builds boringd for linux/arm64 on the
 # Mac, ships the infra scripts + binary into the guest, runs bootstrap + the
 # arm64 image builds + networking + boringd there, and forwards port 8080 back to
 # the Mac. Then point apps/web/.env at http://localhost:8080 and `npm run dev`.
 #
-# Options (env): SKIP_DESKTOP=1 (skip the ~8-min desktop image), BORING_TOKEN,
-#   BORING_S3_* (persistent volumes), VM=<lima instance name> (default: boring).
+# Options (env): BORING_AGENT_PROVIDER=auto|anthropic|codex,
+#   BORING_AGENT_MODEL, BORING_CODEX_AUTH_FILE, SKIP_DESKTOP=1 (skip the
+#   ~8-min desktop image), BORING_TOKEN, BORING_S3_* (persistent volumes),
+#   BORING_CORS_ORIGIN, VM=<lima instance name> (default: boring).
 #
 set -euo pipefail
 
 VM="${VM:-boring}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LIMA_YAML="${REPO_ROOT}/infra/local/lima-boring.yaml"
+AGENT_PROVIDER="${BORING_AGENT_PROVIDER:-auto}"
+CODEX_BIN="/usr/local/bin/codex"
+CODEX_HOME="/var/lib/boring/codex"
+CODEX_WORKDIR="/var/lib/boring/codex-work"
+CODEX_USER="boring-codex"
+EFFECTIVE_BORING_TOKEN="${BORING_TOKEN:-}"
 
 log()  { printf '\033[1;34m[local]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[local:error]\033[0m %s\n' "$*" >&2; exit 1; }
 invm() { limactl shell "${VM}" -- sudo bash -c "$*"; }
 
 # --- 0. host preflight -------------------------------------------------------
+case "${AGENT_PROVIDER}" in
+	auto | anthropic | codex) : ;;
+	*) die "BORING_AGENT_PROVIDER must be auto, anthropic, or codex" ;;
+esac
+if [[ -n "${BORING_CODEX_AUTH_FILE:-}" && "${AGENT_PROVIDER}" != "codex" ]]; then
+	die "BORING_CODEX_AUTH_FILE requires BORING_AGENT_PROVIDER=codex"
+fi
+if [[ -n "${BORING_CODEX_AUTH_FILE:-}" && ! -f "${BORING_CODEX_AUTH_FILE}" ]]; then
+	die "BORING_CODEX_AUTH_FILE does not exist: ${BORING_CODEX_AUTH_FILE}"
+fi
 [ "$(uname -s)" = "Darwin" ] || die "this script is for a Mac host; on Linux use infra/setup.sh directly"
 command -v limactl >/dev/null || die "Lima not installed — run: brew install lima"
 command -v go >/dev/null || die "Go not installed on the Mac (needed to cross-build boringd) — brew install go"
@@ -46,6 +65,23 @@ invm 'test -e /dev/kvm' || die "/dev/kvm missing in the guest — nested virtual
 GUEST_ARCH="$(limactl shell "${VM}" -- uname -m)"
 log "  ok: guest is ${GUEST_ARCH} with /dev/kvm"
 
+# Preserve an existing Lima token on every rerun. In particular, a normal
+# provider=auto rerun must not erase the token that protects an already-installed
+# Codex provider on the guest's non-loopback listener.
+if [[ -z "${EFFECTIVE_BORING_TOKEN}" ]]; then
+	EFFECTIVE_BORING_TOKEN="$(invm "sed -n 's/^BORING_TOKEN=//p' /etc/boring/boringd.env 2>/dev/null | tail -n1" || true)"
+	if [[ -n "${EFFECTIVE_BORING_TOKEN}" ]]; then
+		log "reusing the existing Lima bearer token"
+	elif [[ "${AGENT_PROVIDER}" == "codex" ]]; then
+		# boringd listens on the Lima guest's non-loopback interface so host port
+		# forwarding can reach it. Give an explicit Codex install a stable token
+		# even though the forwarded host socket itself is loopback-only.
+		command -v openssl >/dev/null || die "openssl is required to generate the Lima bearer token"
+		EFFECTIVE_BORING_TOKEN="$(openssl rand -hex 32)"
+		log "generated a bearer token for the Lima-hosted Codex agents"
+	fi
+fi
+
 # --- 3. cross-build boringd for the guest arch on the Mac --------------------
 log "Cross-building boringd for linux/${GUEST_ARCH}…"
 GOARCH="arm64"; [ "${GUEST_ARCH}" = "x86_64" ] && GOARCH="amd64"
@@ -62,6 +98,29 @@ invm 'chmod +x /usr/local/bin/boringd'
 # --- 5. build the stack in the guest (arch-adapted scripts auto-detect) ------
 log "bootstrap (firecracker + jailer + kernel + base rootfs)…"
 invm 'bash /root/infra/bootstrap.sh'
+if [[ "${AGENT_PROVIDER}" == "codex" ]]; then
+	log "installing the host Codex CLI in Lima…"
+	invm 'bash /root/infra/install-codex.sh'
+
+	if invm "test -s ${CODEX_HOME}/auth.json"; then
+		log "keeping the existing host Codex login"
+	elif [[ -n "${BORING_CODEX_AUTH_FILE:-}" ]]; then
+		log "seeding the first host Codex login (secret not printed)…"
+		limactl shell "${VM}" -- sudo bash -c \
+			"tmp=\$(mktemp); trap 'rm -f \"\${tmp}\"' EXIT; cat > \"\${tmp}\"; install -o ${CODEX_USER} -g ${CODEX_USER} -m0600 \"\${tmp}\" ${CODEX_HOME}/auth.json" \
+			< "${BORING_CODEX_AUTH_FILE}"
+	else
+		log "first-time Codex login: open the displayed URL and enter its device code"
+		limactl shell "${VM}" -- sudo runuser --user "${CODEX_USER}" -- \
+			env HOME="${CODEX_HOME}" CODEX_HOME="${CODEX_HOME}" \
+			"${CODEX_BIN}" login --device-auth
+	fi
+	invm "test -s ${CODEX_HOME}/auth.json" || die "Codex login did not create ${CODEX_HOME}/auth.json"
+	limactl shell "${VM}" -- sudo runuser --user "${CODEX_USER}" -- \
+		env HOME="${CODEX_HOME}" CODEX_HOME="${CODEX_HOME}" \
+		"${CODEX_BIN}" login status || \
+		die "Codex login validation failed; authenticate ${CODEX_USER} again"
+fi
 # (bootstrap.sh already calls build-rootfs.sh — no separate invocation needed)
 log "python snapshot template (~3ms restore; non-fatal — cold boot works without it)…"
 invm 'bash /root/infra/build-template.sh python' || log "  snapshot template unavailable on ${GUEST_ARCH} — python will cold-boot instead"
@@ -82,7 +141,14 @@ BORING_ADDR=0.0.0.0:8080
 BORING_ALLOW_PERSISTENT=1
 BORING_JAILER=1
 BORING_NET=1
-BORING_TOKEN=${BORING_TOKEN:-}
+BORING_TOKEN=${EFFECTIVE_BORING_TOKEN}
+BORING_CORS_ORIGIN=${BORING_CORS_ORIGIN:-}
+BORING_AGENT_PROVIDER=${AGENT_PROVIDER}
+BORING_AGENT_MODEL=${BORING_AGENT_MODEL:-}
+BORING_CODEX_BIN=${CODEX_BIN}
+BORING_CODEX_HOME=${CODEX_HOME}
+BORING_CODEX_WORKDIR=${CODEX_WORKDIR}
+BORING_CODEX_USER=${CODEX_USER}
 BORING_ANTHROPIC_KEY=${BORING_ANTHROPIC_KEY:-}
 BORING_OPENROUTER_KEY=${BORING_OPENROUTER_KEY:-}
 BORING_S3_ENDPOINT=${BORING_S3_ENDPOINT:-}
@@ -109,6 +175,12 @@ echo "  ${HEALTH}"
 echo "${HEALTH}" | grep -q '"kvm"' || die "port ${HOST_PORT} on the Mac isn't boringd (got: ${HEALTH:-nothing}) — is something else bound to it? change hostPort in ${LIMA_YAML} to a free port, then 'limactl stop ${VM}' and re-run."
 
 log "Done. A boring computers host is running on your Mac (in the '${VM}' Lima VM)."
-echo "  Point apps/web/.env at it:  BORING_URL=http://localhost:${HOST_PORT} $( [ -n "${BORING_TOKEN:-}" ] && echo "(+ BORING_TOKEN)" )"
+if [[ "${AGENT_PROVIDER}" == "codex" ]]; then
+	echo "  Copy these two lines into apps/web/.env:"
+	echo "    BORING_URL=http://localhost:${HOST_PORT}"
+	echo "    BORING_TOKEN=${EFFECTIVE_BORING_TOKEN}"
+else
+	echo "  Point apps/web/.env at it:  BORING_URL=http://localhost:${HOST_PORT} $( [ -n "${EFFECTIVE_BORING_TOKEN}" ] && echo "(+ BORING_TOKEN)" )"
+fi
 echo "  Then:  npm run dev -w web   → http://localhost:5173"
 echo "  Stop the VM (frees RAM):  limactl stop ${VM}"

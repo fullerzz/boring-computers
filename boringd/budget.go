@@ -6,9 +6,9 @@ import (
 )
 
 // dailyLimit is a global per-UTC-day counter that trips a circuit breaker to cap
-// runaway cost on the shared Anthropic key. The per-IP limiters handle normal
-// throttling; this is the catastrophe ceiling (viral traffic, distributed
-// abuse). max <= 0 disables it.
+// runaway agent or inference usage. The per-IP limiters handle normal throttling;
+// this is the catastrophe ceiling (viral traffic, distributed abuse). max <= 0
+// disables it.
 type dailyLimit struct {
 	mu    sync.Mutex
 	day   int

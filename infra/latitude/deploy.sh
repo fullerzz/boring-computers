@@ -103,19 +103,30 @@ REMOTE_BUILD
 echo "==> [3/5] installing systemd unit + env file"
 scp "${SSH_OPTS[@]}" "${SCRIPT_DIR}/boringd.service" "${REMOTE}:/etc/systemd/system/boringd.service"
 
-# Write /etc/boring/boringd.env. Only set BORING_TOKEN if provided; never echo it.
+# Update only deploy-owned keys. setup.sh may have written provider credentials
+# and paths here, so replacing the whole file would silently disable Codex.
 if [[ -n "${BORING_TOKEN}" ]]; then
-  echo "    writing /etc/boring/boringd.env WITH a BORING_TOKEN (auth required)"
-  ssh "${SSH_OPTS[@]}" "${REMOTE}" "install -d -m 0755 /etc/boring && umask 077 && cat > /etc/boring/boringd.env" <<EOF
-BORING_TOKEN=${BORING_TOKEN}
-BORING_MAX=20
-EOF
+  echo "    updating BORING_TOKEN and BORING_MAX; preserving the rest of boringd.env"
 else
-  echo "    writing /etc/boring/boringd.env WITHOUT a token (open — keep behind the SSH tunnel!)"
-  ssh "${SSH_OPTS[@]}" "${REMOTE}" "install -d -m 0755 /etc/boring && umask 077 && cat > /etc/boring/boringd.env" <<EOF
-BORING_MAX=20
-EOF
+  echo "    updating BORING_MAX; preserving boringd.env and any existing token"
 fi
+{
+  printf 'BORING_MAX=20\n'
+  if [[ -n "${BORING_TOKEN}" ]]; then
+    printf 'BORING_TOKEN=%s\n' "${BORING_TOKEN}"
+  fi
+} | ssh "${SSH_OPTS[@]}" "${REMOTE}" 'set -euo pipefail
+install -d -m0755 /etc/boring
+overlay=$(mktemp)
+next=$(mktemp /etc/boring/.boringd.env.XXXXXX)
+trap '\''rm -f "$overlay" "$next"'\'' EXIT
+cat > "$overlay"
+if [ -f /etc/boring/boringd.env ]; then
+  awk -F= '\''NR == FNR { keys[$1] = 1; next } !($1 in keys)'\'' \
+    "$overlay" /etc/boring/boringd.env > "$next"
+fi
+cat "$overlay" >> "$next"
+install -m0600 "$next" /etc/boring/boringd.env'
 
 # ---- 4. (re)start service ----------------------------------------------------
 echo "==> [4/5] daemon-reload + enable --now boringd"

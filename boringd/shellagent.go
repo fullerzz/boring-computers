@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -29,6 +31,7 @@ If the goal is a web app, game, site, or server: build it as a self-contained pa
 You have a limited number of steps — be efficient. When done, reply with one sentence starting with "Done:" and stop calling tools.`
 
 const agentPrompt = "@> " // unique PS1 so output capture works on any shell
+const maxShellAgentCommandBytes = 64 << 10
 
 var ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\r`)
 var promptRe = regexp.MustCompile(regexp.QuoteMeta(agentPrompt))
@@ -80,86 +83,76 @@ func (s *Server) runShellAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	time.Sleep(300 * time.Millisecond)
 
-	tool := map[string]any{
-		"name":        "run_command",
-		"description": "Run one shell command in the Linux terminal and get its combined stdout/stderr back.",
-		"input_schema": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"command": map[string]any{"type": "string", "description": "the shell command to run"}},
-			"required":   []string{"command"},
-		},
-	}
-	messages := []json.RawMessage{userTextMessage("Your task: " + goal)}
-
 	guard.send("say", "On it — let me get to work in the terminal.")
-	for step := 0; step < s.cfg.AgentMaxSteps; step++ {
-		if guard.stopped() {
-			return
-		}
-		// Keep the machine alive while we're working on it — a run must not die
-		// to the TTL reaper mid-command.
-		s.mgr.ExtendIfExpiring(id, 2*time.Minute)
-		resp, err := callAnthropicAPI(s.cfg, anthropicRequest{
-			Model:     s.cfg.AgentModel,
-			MaxTokens: 4096,
-			System:    shellAgentSystem,
-			Tools:     []any{tool},
-			Messages:  messages,
-			Effort:    "low",
-		})
-		if err != nil {
-			guard.send("error", err.Error())
-			return
-		}
-		messages = append(messages, assistantMessage(resp.Content))
-
-		var results []json.RawMessage
-		for _, raw := range resp.Content {
-			var b blockHead
-			if json.Unmarshal(raw, &b) != nil {
-				continue
-			}
-			switch b.Type {
-			case "text":
-				if t := strings.TrimSpace(b.Text); t != "" {
-					guard.send("say", t)
-					if m := portRe.FindStringSubmatch(b.Text); m != nil {
-						if port, _ := strconv.Atoi(m[1]); port > 0 && port < 65536 {
-							guard.send("preview", m[1])
-						}
-					}
+	// Keep the machine alive while the model reasons and before every command.
+	s.mgr.ExtendIfExpiring(id, 2*time.Minute)
+	runErr := s.agent.Run(guard.ctx, agentRun{
+		Goal:       goal,
+		System:     shellAgentSystem,
+		Model:      s.cfg.AgentModel,
+		Effort:     "low",
+		MaxSteps:   s.cfg.AgentMaxSteps,
+		MaxTokens:  4096,
+		WorkingDir: s.cfg.CodexWorkDir,
+		Tool: agentTool{
+			Kind:        agentToolShell,
+			Name:        "run_command",
+			Description: "Run one shell command in the Linux terminal and get its combined stdout/stderr back.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{"command": map[string]any{
+					"type":        "string",
+					"description": "the shell command to run",
+					"maxLength":   maxShellAgentCommandBytes,
+				}},
+				"required":             []string{"command"},
+				"additionalProperties": false,
+			},
+			Call: func(ctx context.Context, input map[string]any) agentToolResult {
+				if err := ctx.Err(); err != nil {
+					return agentToolResult{Text: err.Error(), IsError: true}
 				}
-			case "tool_use":
-				if guard.stopped() {
-					return
-				}
-				cmd, _ := b.Input["command"].(string)
+				cmd, _ := input["command"].(string)
 				cmd = strings.TrimSpace(cmd)
 				if cmd == "" {
-					results = append(results, textToolResult(b.ID, "(empty command)", true))
-					continue
+					return agentToolResult{Text: "(empty command)", IsError: true}
+				}
+				if len(cmd) > maxShellAgentCommandBytes {
+					return agentToolResult{Text: "command is too large", IsError: true}
 				}
 				guard.send("action", "$ "+cmd)
-				out := runGuestCommand(console, sub, cmd, 30*time.Second)
-				results = append(results, textToolResult(b.ID, out, false))
+				s.mgr.ExtendIfExpiring(id, 2*time.Minute)
+				return agentToolResult{Text: runGuestCommand(ctx, console, sub, cmd, 30*time.Second)}
+			},
+		},
+		Say: func(text string) {
+			guard.send("say", text)
+			if match := portRe.FindStringSubmatch(text); match != nil {
+				if port, _ := strconv.Atoi(match[1]); port > 0 && port < 65536 {
+					guard.send("preview", match[1])
+				}
 			}
-		}
-		if len(results) == 0 {
-			guard.send("done", "")
-			return
-		}
-		messages = append(messages, userToolResults(results))
+		},
+	})
+	if runErr == nil {
+		guard.send("done", "")
+	} else if errors.Is(runErr, errAgentStepLimit) {
+		guard.send("done", errAgentStepLimit.Error())
+	} else if !errors.Is(runErr, context.Canceled) {
+		guard.send("error", runErr.Error())
 	}
-	guard.send("done", "reached the step limit")
 }
 
 // writeConsoleChunked writes to the guest serial in small pieces with brief
 // pauses so the guest tty input buffer keeps up (a large single write overflows
 // it and garbles the command).
-func writeConsoleChunked(console *Console, s string) error {
+func writeConsoleChunked(ctx context.Context, console *Console, s string) error {
 	const chunk = 128
 	b := []byte(s)
 	for i := 0; i < len(b); i += chunk {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		end := i + chunk
 		if end > len(b) {
 			end = len(b)
@@ -168,15 +161,30 @@ func writeConsoleChunked(console *Console, s string) error {
 			return err
 		}
 		if end < len(b) {
-			time.Sleep(15 * time.Millisecond)
+			timer := time.NewTimer(15 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return nil
 }
 
+func interruptGuestCommand(console *Console) {
+	_, _ = console.Write([]byte{0x03})
+}
+
 // runGuestCommand types a command into the guest console and returns its output,
 // captured by watching for the shell prompt to reappear.
-func runGuestCommand(console *Console, sub *consoleSub, cmd string, timeout time.Duration) string {
+func runGuestCommand(ctx context.Context, console *Console, sub *consoleSub, cmd string, timeout time.Duration) string {
 	// Drain anything buffered so we only read this command's output.
 	for {
 		select {
@@ -190,13 +198,21 @@ func runGuestCommand(console *Console, sub *consoleSub, cmd string, timeout time
 	// overflows on a large single write (garbling big commands), which makes the
 	// agent fall back to many tiny appends and burn its step budget. Chunking lets
 	// it write a whole file in one command.
-	if err := writeConsoleChunked(console, cmd+"\n"); err != nil {
+	if err := writeConsoleChunked(ctx, console, cmd+"\n"); err != nil {
+		if ctx.Err() != nil {
+			interruptGuestCommand(console)
+			return finalizeOutput("", cmd) + "\n[canceled]"
+		}
 		return "[the terminal is gone]"
 	}
 	var buf bytes.Buffer
-	deadline := time.After(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			interruptGuestCommand(console)
+			return finalizeOutput(buf.String(), cmd) + "\n[canceled]"
 		case chunk, ok := <-sub.ch:
 			if !ok {
 				return finalizeOutput(buf.String(), cmd)
@@ -219,7 +235,8 @@ func runGuestCommand(console *Console, sub *consoleSub, cmd string, timeout time
 				}
 				return finalizeOutput(buf.String(), cmd)
 			}
-		case <-deadline:
+		case <-deadline.C:
+			interruptGuestCommand(console)
 			return finalizeOutput(buf.String(), cmd) + "\n[still running — moved on]"
 		}
 	}

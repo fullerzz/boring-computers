@@ -20,6 +20,11 @@ is right if boringd is on the same machine or reached over an SSH tunnel; the
 Mac/Lima local setup forwards to `http://localhost:8088`). If your boringd sets
 `BORING_TOKEN`, pass the same value so the server can authenticate.
 
+`run_task` uses the agent provider configured on boringd. With
+`BORING_AGENT_PROVIDER=codex`, it therefore uses the host's Codex subscription;
+`BORING_TOKEN` is only daemon access control, and no Codex credential belongs in
+the MCP configuration.
+
 ## Run
 
 ```bash
@@ -35,12 +40,15 @@ _"launch a computer and build me a snake game."_
 
 ```json
 {
-	"mcpServers": {
-		"boring-computers": {
-			"command": "npx",
-			"args": ["-y", "boring-computers-mcp"],
-			"env": { "BORING_URL": "http://localhost:8080" }
-		}
-	}
+  "mcpServers": {
+    "boring-computers": {
+      "command": "npx",
+      "args": ["-y", "boring-computers-mcp"],
+      "env": {
+        "BORING_URL": "http://localhost:8080",
+        "BORING_TOKEN": "same-token-as-boringd"
+      }
+    }
+  }
 }
 ```

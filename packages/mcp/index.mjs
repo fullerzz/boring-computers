@@ -18,18 +18,21 @@ import { make } from "boring-computers-sdk";
 const BASE = process.env.BORING_URL || "http://localhost:8080";
 const WSBASE = BASE.replace(/^http/, "ws");
 const PREVIEW_HOST = new URL(BASE).host;
+const TOKEN = process.env.BORING_TOKEN || undefined;
 
 // The MCP protocol layer is Promise-based; machine ops go through the Effect SDK,
 // run to a Promise at this boundary.
-const boring = make({ baseUrl: BASE });
+const boring = make({ baseUrl: BASE, token: TOKEN });
 const run = (effect) => Effect.runPromise(effect);
 
 // Run a natural-language task via the terminal agent, collecting its narration.
 function runTask(id, goal) {
   return new Promise((resolve) => {
-    const ws = new WebSocket(
-      `${WSBASE}/v1/machines/${id}/shell-agent?goal=${encodeURIComponent(goal)}`,
-    );
+    const query = new URLSearchParams({ goal });
+    const url = `${WSBASE}/v1/machines/${id}/shell-agent?${query}`;
+    const ws = TOKEN
+      ? new WebSocket(url, { headers: { Authorization: `Bearer ${TOKEN}` } })
+      : new WebSocket(url);
     const log = [];
     let preview = null;
     const timer = setTimeout(() => {
@@ -294,7 +297,9 @@ async function dispatch(name, a) {
       return text(out);
     }
     case "screenshot": {
-      const res = await fetch(`${BASE}/v1/machines/${a.id}/screenshot`);
+      const res = await fetch(`${BASE}/v1/machines/${a.id}/screenshot`, {
+        headers: TOKEN ? { Authorization: `Bearer ${TOKEN}` } : undefined,
+      });
       if (!res.ok) throw new Error(`screenshot failed (${res.status})`);
       const buf = Buffer.from(await res.arrayBuffer());
       return {

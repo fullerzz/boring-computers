@@ -30,6 +30,26 @@ LATITUDE_SERVER_ID=sv_...          # or put it in ~/.config/latitude/server_id
 
 All scripts here `source` this file. The API key is never printed.
 
+### Codex subscription setup
+
+For a new box, the top-level setup script is the shortest path to a complete
+Codex-backed deployment. Make sure the Latitude SSH key is available through
+your SSH agent or host configuration, then run:
+
+```sh
+source ~/.config/latitude/server.env
+BORING_AGENT_PROVIDER=codex BIND_LOCALHOST=1 \
+  ./infra/setup.sh "root@${SERVER_IP}"
+```
+
+Setup installs the pinned Codex CLI in a root-owned runtime directory, runs it
+under an unprivileged host account, and on the first run displays the ChatGPT
+device-login flow. For unattended seeding,
+also set `BORING_CODEX_AUTH_FILE=/path/to/auth.json`; setup copies it only when
+the host has no existing login. The localhost bind is reachable through the SSH
+tunnel below. If you intentionally use a public bind instead, Codex setup and
+the daemon both require a non-empty `BORING_TOKEN`.
+
 ---
 
 ## 1. Bootstrap the box (once)
@@ -69,8 +89,9 @@ infra/latitude/deploy.sh
 This rsyncs `boringd/` to `/opt/boring/src/`, builds a static binary to
 `/usr/local/bin/boringd`, installs `boringd.service`, writes
 `/etc/boring/boringd.env` (with `BORING_TOKEN` if you set one), enables the
-service, and curls `localhost:8080/healthz` to confirm. Re-run any time to ship
-a new build.
+service, and checks `localhost:8080/healthz`. Re-run any time to ship a new
+build; deploy updates its own keys while preserving Codex provider, auth-path,
+and other setup configuration already in the environment file.
 
 Logs: `ssh -i "$SSH_KEY" root@$SERVER_IP journalctl -u boringd -f`
 
@@ -195,10 +216,10 @@ only through the SSH tunnel.
 
 ## Files in this directory
 
-| File | Purpose |
-|------|---------|
-| `deploy.sh` | Build & deploy boringd to the box; install/enable systemd unit; health-check. |
-| `tunnel.sh` | SSH tunnel `localhost:8080 → box:8080` for running the demo. |
-| `teardown.sh` | Delete the Latitude server via API to stop billing (confirmation required). |
-| `boringd.service` | systemd unit installed on the box by `deploy.sh`. |
-| `README.md` | This runbook. |
+| File              | Purpose                                                                       |
+| ----------------- | ----------------------------------------------------------------------------- |
+| `deploy.sh`       | Build & deploy boringd to the box; install/enable systemd unit; health-check. |
+| `tunnel.sh`       | SSH tunnel `localhost:8080 → box:8080` for running the demo.                  |
+| `teardown.sh`     | Delete the Latitude server via API to stop billing (confirmation required).   |
+| `boringd.service` | systemd unit installed on the box by `deploy.sh`.                             |
+| `README.md`       | This runbook.                                                                 |

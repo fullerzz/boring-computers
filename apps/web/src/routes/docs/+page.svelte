@@ -93,6 +93,23 @@ curl -s -X POST ${API}/v1/machines \\
 			</tbody>
 		</table>
 	</div>
+	<p class="mt-3 text-[13px] leading-relaxed text-ink-muted">
+		The built-in agents can run through Anthropic or an OpenAI Codex subscription. For Codex, set <code
+			class="text-ink">BORING_AGENT_PROVIDER=codex</code
+		>
+		when running
+		<code class="text-ink">infra/setup.sh</code>; setup installs the host-side Codex runtime and
+		starts a device login. Subscription-backed agents require a bearer token or a localhost-only
+		deployment. Codex credentials stay on the host and are never copied into a microVM.
+	</p>
+	<p class="mt-3 text-[13px] leading-relaxed text-ink-muted">
+		For local or tunneled development, set private <code class="text-ink">BORING_URL</code> and
+		<code class="text-ink">BORING_TOKEN</code> values so Vite can authenticate HTTP and WebSocket
+		requests. A production <code class="text-ink">PUBLIC_BORING_URL</code> connects from the browser
+		directly and needs HTTPS/WSS plus a matching <code class="text-ink">BORING_CORS_ORIGIN</code>.
+		Do not expose a daemon token or Codex credential to the browser; put protected direct
+		deployments behind an authenticating HTTP and WebSocket reverse proxy.
+	</p>
 
 	<h2 class="mt-12 text-[15px] font-semibold text-ink">Previews</h2>
 	<p class="mt-2 text-[13px] leading-relaxed text-ink-muted">
@@ -106,7 +123,9 @@ curl -s -X POST ${API}/v1/machines \\
 	<h2 class="mt-12 text-[15px] font-semibold text-ink">Inference</h2>
 	<p class="mt-2 text-[13px] leading-relaxed text-ink-muted">
 		An OpenAI-compatible gateway — Claude runs on Anthropic, everything else routes through
-		OpenRouter (set your own <code class="text-ink">BORING_OPENROUTER_KEY</code>).
+		OpenRouter (set your own <code class="text-ink">BORING_OPENROUTER_KEY</code>). Codex
+		subscription auth is intentionally limited to the built-in agents and is not a general OpenAI
+		API credential for this endpoint.
 	</p>
 	<div class="mt-3 overflow-x-auto rounded-geist border border-line">
 		<table class="w-full border-collapse font-mono text-[12px]">

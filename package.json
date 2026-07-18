@@ -21,5 +21,11 @@
 	"devDependencies": {
 		"turbo": "^2.5.0"
 	},
-	"packageManager": "npm@11.16.0"
+	"packageManager": "npm@11.16.0",
+	"allowScripts": {
+		"esbuild@0.28.1": true,
+		"msgpackr-extract@3.0.4": true,
+		"fsevents@2.3.2": true,
+		"fsevents@2.3.3": true
+	}
 }

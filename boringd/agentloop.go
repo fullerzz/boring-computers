@@ -1,19 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // defaultAgentGoal is used when the client doesn't pass ?goal=. The desktop is a
 // minimal X session with a terminal on screen, so the default task is
 // terminal-driven (the most reliable thing to demo).
 const defaultAgentGoal = "Open the web browser, search for 'Firecracker microVM', open a result, and tell me one interesting thing you find."
+const maxComputerTypeRunes = 1024
 
 const agentSystemPrompt = `You are operating a Linux desktop by looking at screenshots and controlling the mouse and keyboard. This is a LIVE demo on a public website — real people are watching your screen right now.
 
@@ -73,69 +77,77 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tool := map[string]any{
-		"type":              "computer_20251124",
-		"name":              "computer",
-		"display_width_px":  cli.width,
-		"display_height_px": cli.height,
-		"display_number":    0,
-	}
-	messages := []json.RawMessage{userGoalMessage(goal, shot)}
-
-	for step := 0; step < s.cfg.AgentMaxSteps; step++ {
-		if guard.stopped() {
-			return
-		}
-		// Keep the machine alive while we're working on it — a run must not die
-		// to the TTL reaper mid-action.
-		s.mgr.ExtendIfExpiring(id, 2*time.Minute)
-		resp, err := callAnthropicAPI(s.cfg, anthropicRequest{
-			Model:      s.cfg.AgentModel,
-			MaxTokens:  2048,
-			System:     agentSystemPrompt,
-			Tools:      []any{tool},
-			Messages:   messages,
-			Effort:     "medium",
-			BetaHeader: "computer-use-2025-11-24",
-		})
-		if err != nil {
-			guard.send("error", err.Error())
-			return
-		}
-		messages = append(messages, assistantMessage(resp.Content))
-
-		var results []json.RawMessage
-		for _, raw := range resp.Content {
-			var b blockHead
-			if json.Unmarshal(raw, &b) != nil {
-				continue
-			}
-			switch b.Type {
-			case "text":
-				if t := strings.TrimSpace(b.Text); t != "" {
-					guard.send("say", t)
+	// Keep the machine alive while the model reasons and before every action.
+	s.mgr.ExtendIfExpiring(id, 2*time.Minute)
+	err = s.agent.Run(guard.ctx, agentRun{
+		Goal:       goal,
+		System:     agentSystemPrompt,
+		Model:      s.cfg.AgentModel,
+		Effort:     "medium",
+		MaxSteps:   s.cfg.AgentMaxSteps,
+		MaxTokens:  2048,
+		WorkingDir: s.cfg.CodexWorkDir,
+		InitialPNG: shot,
+		Tool: agentTool{
+			Kind:          agentToolComputer,
+			Name:          "computer",
+			Description:   "Inspect and control the live Linux desktop. Every action returns an updated screenshot.",
+			InputSchema:   computerInputSchema(),
+			DisplayWidth:  cli.width,
+			DisplayHeight: cli.height,
+			Call: func(ctx context.Context, input map[string]any) agentToolResult {
+				if err := ctx.Err(); err != nil {
+					return agentToolResult{Text: err.Error(), IsError: true}
 				}
-			case "tool_use":
-				if guard.stopped() {
-					return
-				}
-				guard.send("action", describeAction(b.Input))
-				out, errText := executeAction(cli, b.Input)
-				results = append(results, toolResult(b.ID, out, errText))
-			}
-		}
-		if len(results) == 0 {
-			guard.send("done", "")
-			return
-		}
-		messages = append(messages, userToolResults(results))
+				guard.send("action", describeAction(input))
+				s.mgr.ExtendIfExpiring(id, 2*time.Minute)
+				png, errText := executeAction(ctx, cli, input)
+				return agentToolResult{PNG: png, Text: errText, IsError: errText != ""}
+			},
+		},
+		Say: func(text string) { guard.send("say", text) },
+	})
+	if err == nil {
+		guard.send("done", "")
+	} else if errors.Is(err, errAgentStepLimit) {
+		guard.send("done", errAgentStepLimit.Error())
+	} else if !errors.Is(err, context.Canceled) {
+		guard.send("error", err.Error())
 	}
-	guard.send("done", "reached the step limit")
+}
+
+func computerInputSchema() map[string]any {
+	coordinate := map[string]any{
+		"type":     "array",
+		"minItems": 2,
+		"maxItems": 2,
+		"items":    map[string]any{"type": "number"},
+	}
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"action": map[string]any{
+				"type": "string",
+				"enum": []string{
+					"screenshot", "mouse_move", "left_click", "right_click", "middle_click",
+					"double_click", "triple_click", "left_click_drag", "type", "key", "scroll", "wait",
+				},
+			},
+			"coordinate":       coordinate,
+			"start_coordinate": coordinate,
+			"text":             map[string]any{"type": "string", "maxLength": maxComputerTypeRunes},
+			"scroll_direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
+			"scroll_amount":    map[string]any{"type": "number"},
+			"duration":         map[string]any{"type": "number"},
+		},
+		"required":             []string{"action"},
+		"additionalProperties": false,
+	}
 }
 
 // executeAction performs a computer-use action and returns a fresh screenshot
 // (or an error string to feed back as an is_error tool result).
-func executeAction(cli *rfbClient, in map[string]any) ([]byte, string) {
+func executeAction(ctx context.Context, cli *rfbClient, in map[string]any) ([]byte, string) {
 	action, _ := in["action"].(string)
 	coord := func(key string) (int, int, bool) {
 		c, ok := in[key].([]any)
@@ -192,7 +204,12 @@ func executeAction(cli *rfbClient, in map[string]any) ([]byte, string) {
 		}
 	case "type":
 		if t, ok := in["text"].(string); ok {
-			cli.Type(t)
+			if utf8.RuneCountInString(t) > maxComputerTypeRunes {
+				return nil, "text is too large"
+			}
+			if err := cli.Type(ctx, t); err != nil {
+				return nil, err.Error()
+			}
 		}
 	case "key":
 		if t, ok := in["text"].(string); ok {
