@@ -29,6 +29,14 @@ func managedShellHeaders(cfg Config, lease string) http.Header {
 	}
 }
 
+func installTestAnthropicProvider(server *Server) {
+	provider := newAnthropicProvider(server.cfg)
+	provider.callModel = func(ctx context.Context, request anthropicRequest) (*apiResp, error) {
+		return server.shellModel(ctx, server.cfg, request)
+	}
+	server.agent = provider
+}
+
 func persistManagedAgentLeaseFixture(t *testing.T, mgr *Manager, machine *Machine) (time.Time, *time.Timer, []byte) {
 	t.Helper()
 	expiresAt := time.Now().UTC().Add(90 * time.Second)
@@ -182,6 +190,7 @@ func TestManagedShellAgentAfterRestartUsesLeaseBoundGuestPTYWithNilConsole(t *te
 	machine := &Machine{ID: id, LeaseID: lease, LeaseGeneration: 1, Status: "running", Ready: true, driver: driver}
 	expiresAt, timer, persisted := persistManagedAgentLeaseFixture(t, mgr, machine)
 	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
 	var calls atomic.Int32
 	server.shellModel = func(ctx context.Context, _ Config, _ anthropicRequest) (*apiResp, error) {
 		if err := ctx.Err(); err != nil {
@@ -257,6 +266,7 @@ func TestManagedComputerAgentDoesNotExtendAuthoritativeLease(t *testing.T) {
 	machine := &Machine{ID: id, LeaseID: lease, LeaseGeneration: 1, Status: "running", Ready: true, driver: driver}
 	expiresAt, timer, persisted := persistManagedAgentLeaseFixture(t, mgr, machine)
 	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
 	server.shellModel = func(ctx context.Context, _ Config, _ anthropicRequest) (*apiResp, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -352,7 +362,9 @@ func TestManagedAgentStartFrameTimeoutClosesConnection(t *testing.T) {
 	id, lease := "m-01020304", "lease-current"
 	mgr := NewManager(cfg)
 	mgr.machines[id] = &Machine{ID: id, LeaseID: lease, Status: "running", Ready: true, driver: &fcDriver{console: nil}}
-	httpServer := httptest.NewServer(NewServer(cfg, mgr))
+	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
+	httpServer := httptest.NewServer(server)
 	defer httpServer.Close()
 	for _, route := range []string{"shell-agent", "agent"} {
 		t.Run(route, func(t *testing.T) {
@@ -386,7 +398,9 @@ func TestManagedAgentRoutesRejectInvalidWebSocketStartFrames(t *testing.T) {
 	id, lease := "m-01020304", "lease-current"
 	mgr := NewManager(cfg)
 	mgr.machines[id] = &Machine{ID: id, LeaseID: lease, Status: "running", Ready: true, driver: &fcDriver{console: nil}}
-	httpServer := httptest.NewServer(NewServer(cfg, mgr))
+	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
+	httpServer := httptest.NewServer(server)
 	defer httpServer.Close()
 
 	for _, route := range []string{"shell-agent", "agent"} {
@@ -477,7 +491,9 @@ func TestManagedComputerAgentUpgradesBeforeDesktopAvailability(t *testing.T) {
 	id, lease := "m-01020304", "lease-current"
 	mgr := NewManager(cfg)
 	mgr.machines[id] = &Machine{ID: id, LeaseID: lease, Status: "running", Ready: true, driver: &fcDriver{console: nil}}
-	httpServer := httptest.NewServer(NewServer(cfg, mgr))
+	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
+	httpServer := httptest.NewServer(server)
 	defer httpServer.Close()
 	url := "ws" + httpServer.URL[len("http"):] + "/v1/machines/" + id + "/agent"
 	connection, response, err := websocket.DefaultDialer.Dial(url, managedShellHeaders(cfg, lease))
@@ -550,7 +566,9 @@ func TestManagedComputerAgentRFBInitFailureIsPostUpgradeAndRedacted(t *testing.T
 		ID: id, LeaseID: lease, Status: "running", Ready: true,
 		driver: &fcDriver{console: nil, vsockUDS: startManagedInvalidRFBVsock(t, secret)},
 	}
-	httpServer := httptest.NewServer(NewServer(cfg, mgr))
+	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
+	httpServer := httptest.NewServer(server)
 	defer httpServer.Close()
 	url := "ws" + httpServer.URL[len("http"):] + "/v1/machines/" + id + "/agent"
 	connection, response, err := websocket.DefaultDialer.Dial(url, managedShellHeaders(cfg, lease))
@@ -583,6 +601,7 @@ func TestManagedShellAgentModelFailureIsRedacted(t *testing.T) {
 	mgr := NewManager(cfg)
 	mgr.machines[id] = &Machine{ID: id, LeaseID: lease, Status: "running", Ready: true, driver: &fcDriver{console: nil}}
 	server := NewServer(cfg, mgr)
+	installTestAnthropicProvider(server)
 	secret := "provider leaked customer-secret"
 	server.shellModel = func(context.Context, Config, anthropicRequest) (*apiResp, error) {
 		return nil, errors.New(secret)

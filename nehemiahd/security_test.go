@@ -83,9 +83,14 @@ func validNehemiahConfig(t *testing.T) Config {
 	cfg.InferenceRatePerMin = 20
 	cfg.DailyAgentMax = 200
 	cfg.DailyInferMax = 3000
+	cfg.AgentProvider = "auto"
 	cfg.AgentModel = "claude-opus-4-8"
 	cfg.AgentMaxSteps = shellAgentStepLimit
 	cfg.AgentMaxConcurrent = 2
+	cfg.CodexBin = "/usr/local/bin/codex"
+	cfg.CodexHome = "/var/lib/nehemiahd/codex"
+	cfg.CodexWorkDir = "/var/lib/nehemiahd/codex-work"
+	cfg.CodexUser = "nehemiah-codex"
 	cfg.Telemetry = TelemetryConfig{
 		EnabledSetting: "true", Endpoint: "https://otel.example.test",
 		Authorization: "Bearer telemetry-secret-value", ServiceVersion: "2026.08.09",
@@ -212,9 +217,14 @@ func TestManagedReleasePolicyRejectsOneFieldDrift(t *testing.T) {
 		{"daily agent budget", func(c *Config) { c.DailyAgentMax++ }},
 		{"daily inference budget", func(c *Config) { c.DailyInferMax++ }},
 		{"anthropic credential", func(c *Config) { c.AnthropicKey = "unexpected-anthropic-key" }},
+		{"agent provider", func(c *Config) { c.AgentProvider = "codex" }},
 		{"agent model", func(c *Config) { c.AgentModel = "other-model" }},
 		{"agent steps", func(c *Config) { c.AgentMaxSteps-- }},
 		{"agent concurrency", func(c *Config) { c.AgentMaxConcurrent++ }},
+		{"codex binary", func(c *Config) { c.CodexBin += ".other" }},
+		{"codex home", func(c *Config) { c.CodexHome += ".other" }},
+		{"codex workdir", func(c *Config) { c.CodexWorkDir += ".other" }},
+		{"codex user", func(c *Config) { c.CodexUser = "other-user" }},
 		{"jailer disabled", func(c *Config) { c.JailerEnable = false }},
 		{"jailer path", func(c *Config) { c.JailerBin += ".other" }},
 		{"jailer uid base", func(c *Config) { c.JailerUID++ }},

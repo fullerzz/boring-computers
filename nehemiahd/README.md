@@ -95,6 +95,15 @@ The WebSocket route also accepts `?token=<token>` in local mode only. Managed
 mode requires the host gateway credential and current lease in headers;
 credentials in URLs are rejected. `/healthz` is always open.
 
+In local/self-hosted mode, `NEHEMIAH_AGENT_PROVIDER=auto` prefers a configured
+Anthropic key, then detected host Codex executable/auth state. Nehemiah does not
+install or authenticate Codex: the operator must provision the executable,
+`NEHEMIAH_CODEX_USER` account, owned home/work directories, and subscription
+state first. Codex then runs as that unprivileged user; it does not inherit daemon
+secrets or gain host shell, MCP, browser, or web-search tools. An unauthenticated
+non-loopback listener cannot enable the Codex provider. Managed hosts never start
+either local agent provider.
+
 ## Environment variables
 
 Agent/inference and S3/volume settings configure local/self-hosted features only.
@@ -125,9 +134,14 @@ to remain unset, even though it pins harmless dormant limit values.
 | `NEHEMIAH_LEASES`                                                | `/var/lib/misc/dnsmasq.leases`   | dnsmasq lease file, for guest IP lookup                                                                                                     |
 | `NEHEMIAH_ANTHROPIC_KEY`                                         | _(unset)_                        | local/self-hosted agent and Claude credential; managed release policy requires it to remain empty                                           |
 | `NEHEMIAH_OPENROUTER_KEY`                                        | _(unset)_                        | local/self-hosted non-Claude inference credential; managed release policy requires it to remain empty                                       |
-| `NEHEMIAH_AGENT_MODEL`                                           | `claude-opus-4-8`                | model for the computer-use / terminal agents                                                                                                |
+| `NEHEMIAH_AGENT_PROVIDER`                                        | `auto`                           | local provider: `anthropic`, `codex`, or `auto` (Anthropic key first, then detected Codex state); managed providers remain disabled         |
+| `NEHEMIAH_AGENT_MODEL`                                           | provider default                 | optional model override; Anthropic defaults to `claude-opus-4-8`, while blank lets Codex use its configured default                         |
 | `NEHEMIAH_AGENT_MAX_STEPS`                                       | `30`                             | agent step cap; managed mode requires `1..30`                                                                                               |
 | `NEHEMIAH_AGENT_MAX_CONCURRENT`                                  | `2`                              | simultaneous agent runs (cost guard)                                                                                                        |
+| `NEHEMIAH_CODEX_BIN`                                             | `/usr/local/bin/codex`           | host Codex CLI used for ephemeral app-server sessions                                                                                       |
+| `NEHEMIAH_CODEX_HOME`                                            | `/var/lib/nehemiahd/codex`       | host-only Codex authentication and configuration directory                                                                                  |
+| `NEHEMIAH_CODEX_WORKDIR`                                         | `/var/lib/nehemiahd/codex-work`  | empty host working directory for ephemeral agent threads                                                                                    |
+| `NEHEMIAH_CODEX_USER`                                            | `nehemiah-codex`                 | operator-provisioned unprivileged OS account used to run Codex                                                                              |
 | `NEHEMIAH_INFER_MAX_TOKENS`                                      | `1024`                           | `max_tokens` clamp on the gateway                                                                                                           |
 | `NEHEMIAH_INFER_RATE`                                            | `20`                             | gateway requests/min per IP                                                                                                                 |
 | `NEHEMIAH_DAILY_AGENT_MAX`                                       | `200`                            | global daily cap on agent runs; managed mode requires `1..10000`                                                                            |

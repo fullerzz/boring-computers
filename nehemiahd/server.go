@@ -25,12 +25,19 @@ type Server struct {
 	guestOps    *guestOperationLimiter
 	hostProbe   hostProbe
 	telemetry   *hostTelemetry
+	agent       agentProvider
 	shellModel  func(context.Context, Config, anthropicRequest) (*apiResp, error)
 }
 
 // NewServer builds the router with all routes from the contract.
 func NewServer(cfg Config, mgr *Manager) *Server {
 	s := &Server{cfg: cfg, mgr: mgr, mux: http.NewServeMux(), infer: newInferLimiter(cfg.InferenceRatePerMin), volLimiter: newInferLimiter(cfg.VolumeRatePerMin), agentBudget: newDailyLimit(cfg.DailyAgentMax), inferBudget: newDailyLimit(cfg.DailyInferMax), guestOps: newGuestOperationLimiter(), hostProbe: systemHostProbe{}, telemetry: &hostTelemetry{}, shellModel: callAnthropicAPIContext}
+	s.agent = newAgentProvider(s.cfg)
+	if anthropic, ok := s.agent.(*anthropicProvider); ok {
+		anthropic.callModel = func(ctx context.Context, request anthropicRequest) (*apiResp, error) {
+			return s.shellModel(ctx, s.cfg, request)
+		}
+	}
 	mgr.CleanupTemplateTransfers()
 	if st, err := newStorage(cfg); err != nil {
 		if cfg.NehemiahMode {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,13 +26,111 @@ type anthropicRequest struct {
 	BetaHeader string // non-empty adds the anthropic-beta header
 }
 
-// callAnthropicAPI posts a request to the Anthropic Messages API and returns
-// the parsed response. Both the computer-use agent and the shell agent use this.
-func callAnthropicAPI(cfg Config, req anthropicRequest) (*apiResp, error) {
-	return callAnthropicAPIContext(context.Background(), cfg, req)
+type anthropicProvider struct {
+	cfg       Config
+	endpoint  string
+	client    *http.Client
+	callModel func(context.Context, anthropicRequest) (*apiResp, error)
 }
 
-func callAnthropicAPIContext(ctx context.Context, cfg Config, req anthropicRequest) (*apiResp, error) {
+func newAnthropicProvider(cfg Config) *anthropicProvider {
+	return &anthropicProvider{
+		cfg:      cfg,
+		endpoint: "https://api.anthropic.com/v1/messages",
+		client:   &http.Client{Timeout: 120 * time.Second},
+	}
+}
+
+func (provider *anthropicProvider) Run(ctx context.Context, run agentRun) error {
+	if run.Model == "" {
+		run.Model = "claude-opus-4-8"
+	}
+	var tool any
+	betaHeader := ""
+	if run.Tool.Kind == agentToolComputer {
+		tool = map[string]any{
+			"type":              "computer_20251124",
+			"name":              run.Tool.Name,
+			"display_width_px":  run.Tool.DisplayWidth,
+			"display_height_px": run.Tool.DisplayHeight,
+			"display_number":    0,
+		}
+		betaHeader = "computer-use-2025-11-24"
+	} else {
+		tool = map[string]any{
+			"name":         run.Tool.Name,
+			"description":  run.Tool.Description,
+			"input_schema": run.Tool.InputSchema,
+		}
+	}
+
+	var messages []json.RawMessage
+	if len(run.InitialPNG) != 0 {
+		messages = []json.RawMessage{userGoalMessage(run.Goal, run.InitialPNG)}
+	} else {
+		messages = []json.RawMessage{userTextMessage("Your task: " + run.Goal)}
+	}
+
+	for step := 0; step < run.MaxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		request := anthropicRequest{
+			Model:      run.Model,
+			MaxTokens:  run.MaxTokens,
+			System:     run.System,
+			Tools:      []any{tool},
+			Messages:   messages,
+			Effort:     run.Effort,
+			BetaHeader: betaHeader,
+		}
+		var response *apiResp
+		var err error
+		if provider.callModel != nil {
+			response, err = provider.callModel(ctx, request)
+		} else {
+			response, err = provider.call(ctx, request)
+		}
+		if err != nil {
+			return err
+		}
+		messages = append(messages, assistantMessage(response.Content))
+
+		var results []json.RawMessage
+		for _, raw := range response.Content {
+			var block blockHead
+			if json.Unmarshal(raw, &block) != nil {
+				continue
+			}
+			switch block.Type {
+			case "text":
+				if text := strings.TrimSpace(block.Text); text != "" {
+					run.say(text)
+				}
+			case "tool_use":
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if run.Tool.Call == nil {
+					return fmt.Errorf("agent tool %q is unavailable", run.Tool.Name)
+				}
+				result := run.Tool.Call(ctx, block.Input)
+				if len(result.PNG) != 0 && !result.IsError {
+					results = append(results, toolResult(block.ID, result.PNG, ""))
+				} else {
+					results = append(results, textToolResult(block.ID, result.Text, result.IsError))
+				}
+			}
+		}
+		if len(results) == 0 {
+			return nil
+		}
+		messages = append(messages, userToolResults(results))
+	}
+	return errAgentStepLimit
+}
+
+func (provider *anthropicProvider) call(ctx context.Context, req anthropicRequest) (*apiResp, error) {
 	body := map[string]any{
 		"model":      req.Model,
 		"max_tokens": req.MaxTokens,
@@ -42,42 +141,53 @@ func callAnthropicAPIContext(ctx context.Context, cfg Config, req anthropicReque
 	if req.Effort != "" {
 		body["output_config"] = map[string]any{"effort": req.Effort}
 	}
-
-	buf, _ := json.Marshal(body)
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", "https://api.anthropic.com/v1/messages", bytes.NewReader(buf))
+	data, _ := json.Marshal(body)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("content-type", "application/json")
-	httpReq.Header.Set("x-api-key", cfg.AnthropicKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	request.Header.Set("content-type", "application/json")
+	request.Header.Set("x-api-key", provider.cfg.AnthropicKey)
+	request.Header.Set("anthropic-version", "2023-06-01")
 	if req.BetaHeader != "" {
-		httpReq.Header.Set("anthropic-beta", req.BetaHeader)
+		request.Header.Set("anthropic-beta", req.BetaHeader)
 	}
-
-	res, err := (&http.Client{Timeout: 120 * time.Second}).Do(httpReq)
+	response, err := provider.client.Do(request)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("the AI is unreachable right now")
 	}
-	defer res.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode != http.StatusOK {
-		var e struct {
+	defer response.Body.Close()
+	responseData, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode != http.StatusOK {
+		var apiError struct {
 			Error struct {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		json.Unmarshal(data, &e)
-		if e.Error.Message != "" {
-			return nil, fmt.Errorf("model error: %s", e.Error.Message)
+		_ = json.Unmarshal(responseData, &apiError)
+		if apiError.Error.Message != "" {
+			return nil, fmt.Errorf("model error: %s", apiError.Error.Message)
 		}
-		return nil, fmt.Errorf("model http %d", res.StatusCode)
+		return nil, fmt.Errorf("model http %d", response.StatusCode)
 	}
-	var out apiResp
-	if err := json.Unmarshal(data, &out); err != nil {
+	var output apiResp
+	if err := json.Unmarshal(responseData, &output); err != nil {
 		return nil, fmt.Errorf("bad model response")
 	}
-	return &out, nil
+	return &output, nil
+}
+
+// callAnthropicAPI posts a request to the Anthropic Messages API and returns
+// the parsed response. Both the computer-use agent and the shell agent use this.
+func callAnthropicAPI(cfg Config, req anthropicRequest) (*apiResp, error) {
+	return callAnthropicAPIContext(context.Background(), cfg, req)
+}
+
+func callAnthropicAPIContext(ctx context.Context, cfg Config, req anthropicRequest) (*apiResp, error) {
+	return newAnthropicProvider(cfg).call(ctx, req)
 }
 
 // agentGuard holds the shared boilerplate that both the computer-use agent and
@@ -90,6 +200,7 @@ type agentGuard struct {
 	keepaliveStop func()
 	ctx           context.Context
 	cancel        context.CancelFunc
+	provider      agentProvider
 }
 
 // setupAgentGuard validates auth, budget and concurrency, upgrades the WebSocket,
@@ -106,7 +217,8 @@ func (s *Server) setupAgentGuard(w http.ResponseWriter, r *http.Request) *agentG
 		_ = conn.WriteJSON(map[string]string{"type": typ, "text": text})
 	}
 
-	if s.cfg.AnthropicKey == "" {
+	provider := s.agent
+	if provider == nil {
 		send("error", "the agent isn't configured on this server")
 		stopKeepalive()
 		conn.Close()
@@ -148,7 +260,7 @@ func (s *Server) setupAgentGuard(w http.ResponseWriter, r *http.Request) *agentG
 	}
 
 	return &agentGuard{
-		conn: conn, send: send, stopped: stopped, stop: stop, keepaliveStop: stopKeepalive, ctx: ctx, cancel: cancel,
+		conn: conn, send: send, stopped: stopped, stop: stop, keepaliveStop: stopKeepalive, ctx: ctx, cancel: cancel, provider: provider,
 	}
 }
 

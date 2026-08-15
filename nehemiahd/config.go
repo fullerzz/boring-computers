@@ -173,12 +173,18 @@ type Config struct {
 	DailyAgentMax int // agent runs (computer-use + terminal) per UTC day
 	DailyInferMax int // inference requests per UTC day
 
-	// Computer-use agent: an AI driving the GUI desktop, streamed to the browser.
-	// AnthropicKey also backs the gateway's Claude path.
+	// Local/self-hosted shell and computer-use agents, streamed to the browser.
+	// AnthropicKey also backs the inference gateway's Claude path; Codex uses the
+	// CLI subscription state in CodexHome and is never enabled in managed mode.
 	AnthropicKey       string // NEHEMIAH_ANTHROPIC_KEY; empty disables the agent
-	AgentModel         string // model id (default claude-opus-4-8)
+	AgentProvider      string // auto, anthropic, or codex (default auto)
+	AgentModel         string // optional model override; Codex uses its configured default when blank
 	AgentMaxSteps      int    // hard cap on model turns per run (cost guard)
 	AgentMaxConcurrent int    // hard cap on simultaneous agent runs (cost guard)
+	CodexBin           string // Codex CLI binary
+	CodexHome          string // dedicated Codex auth/config directory
+	CodexWorkDir       string // empty host workspace used for app-server threads
+	CodexUser          string // unprivileged OS account used to launch Codex
 
 	// Jailer: run firecracker chrooted + unprivileged (defense-in-depth).
 	JailerEnable bool
@@ -280,9 +286,14 @@ func LoadConfig() Config {
 		DailyAgentMax:           envInt("NEHEMIAH_DAILY_AGENT_MAX", 200),
 		DailyInferMax:           envInt("NEHEMIAH_DAILY_INFER_MAX", 3000),
 		AnthropicKey:            getenv("NEHEMIAH_ANTHROPIC_KEY"),
-		AgentModel:              envStr("NEHEMIAH_AGENT_MODEL", "claude-opus-4-8"),
+		AgentProvider:           envStr("NEHEMIAH_AGENT_PROVIDER", "auto"),
+		AgentModel:              getenv("NEHEMIAH_AGENT_MODEL"),
 		AgentMaxSteps:           envInt("NEHEMIAH_AGENT_MAX_STEPS", 30),
 		AgentMaxConcurrent:      envInt("NEHEMIAH_AGENT_MAX_CONCURRENT", 2),
+		CodexBin:                envStr("NEHEMIAH_CODEX_BIN", "/usr/local/bin/codex"),
+		CodexHome:               envStr("NEHEMIAH_CODEX_HOME", "/var/lib/nehemiahd/codex"),
+		CodexWorkDir:            envStr("NEHEMIAH_CODEX_WORKDIR", "/var/lib/nehemiahd/codex-work"),
+		CodexUser:               envStr("NEHEMIAH_CODEX_USER", "nehemiah-codex"),
 		JailerEnable:            getenv("NEHEMIAH_JAILER") == "1",
 		JailerBin:               envStr("NEHEMIAH_JAILER_BIN", "/opt/boring/bin/jailer"),
 		JailerUID:               envInt("NEHEMIAH_JAILER_UID", 30000),
@@ -308,6 +319,10 @@ func LoadConfig() Config {
 	if c.ProviderID == "" {
 		c.ProviderID = c.HostID
 	}
+	c.AgentProvider = strings.ToLower(strings.TrimSpace(c.AgentProvider))
+	if c.AgentModel == "" && (c.NehemiahMode || c.AgentProvider == "anthropic" || c.AgentProvider == "auto" && c.AnthropicKey != "") {
+		c.AgentModel = "claude-opus-4-8"
+	}
 	c.Telemetry = loadTelemetryConfig(os.LookupEnv)
 	return c
 }
@@ -316,6 +331,11 @@ func LoadConfig() Config {
 // unsafe or ambiguous. Local/self-hosted mode remains intentionally permissive,
 // but values that are dangerous in every mode are still rejected.
 func (c Config) Validate() error {
+	switch c.AgentProvider {
+	case "", "auto", "anthropic", "codex":
+	default:
+		return fmt.Errorf("NEHEMIAH_AGENT_PROVIDER must be auto, anthropic, or codex")
+	}
 	if err := c.Telemetry.Validate(c.NehemiahMode,
 		c.InternalToken, c.Token, c.FleetBootstrapToken, c.S3Secret, c.OpenRouterKey, c.AnthropicKey); err != nil {
 		return err
@@ -579,9 +599,14 @@ func (c Config) validateManagedReleasePolicy() error {
 		{"NEHEMIAH_DAILY_AGENT_MAX", c.DailyAgentMax == 200},
 		{"NEHEMIAH_DAILY_INFER_MAX", c.DailyInferMax == 3000},
 		{"NEHEMIAH_ANTHROPIC_KEY", c.AnthropicKey == ""},
+		{"NEHEMIAH_AGENT_PROVIDER", c.AgentProvider == "auto"},
 		{"NEHEMIAH_AGENT_MODEL", c.AgentModel == "claude-opus-4-8"},
 		{"NEHEMIAH_AGENT_MAX_STEPS", c.AgentMaxSteps == shellAgentStepLimit},
 		{"NEHEMIAH_AGENT_MAX_CONCURRENT", c.AgentMaxConcurrent == 2},
+		{"NEHEMIAH_CODEX_BIN", c.CodexBin == "/usr/local/bin/codex"},
+		{"NEHEMIAH_CODEX_HOME", c.CodexHome == "/var/lib/nehemiahd/codex"},
+		{"NEHEMIAH_CODEX_WORKDIR", c.CodexWorkDir == "/var/lib/nehemiahd/codex-work"},
+		{"NEHEMIAH_CODEX_USER", c.CodexUser == "nehemiah-codex"},
 		{"NEHEMIAH_JAILER", c.JailerEnable},
 		{"NEHEMIAH_JAILER_BIN", c.JailerBin == "/opt/boring/bin/jailer"},
 		{"NEHEMIAH_JAILER_UID", c.JailerUID == 30000},

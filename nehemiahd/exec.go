@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -132,7 +133,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	marker := "__EXIT_" + hex.EncodeToString(nb[:])
 	wrapped := "( " + req.Command + " ); echo " + marker + "=$?"
 
-	resp := execCapture(console, sub, wrapped, marker, timeout)
+	resp := execCapture(r.Context(), console, sub, wrapped, marker, timeout)
 	resp.DurationMS = time.Since(start).Milliseconds()
 	resp.Transport = "serial"
 
@@ -149,7 +150,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 // until the `<marker>=<n>` sentinel (finished) or the deadline (timed out). It
 // is runGuestCommand's shape, but parses the sentinel before capping the output
 // so large dumps can't eat the exit code.
-func execCapture(console *Console, sub *consoleSub, wrapped, marker string, timeout time.Duration) execResponse {
+func execCapture(ctx context.Context, console *Console, sub *consoleSub, wrapped, marker string, timeout time.Duration) execResponse {
 	// `<marker>=<digits>` matches only the executed echo — the tty echo-back of
 	// the typed command carries the literal `$?` instead of digits.
 	exitRe := regexp.MustCompile(regexp.QuoteMeta(marker) + `=(\d+)`)
@@ -162,7 +163,7 @@ func execCapture(console *Console, sub *consoleSub, wrapped, marker string, time
 		}
 		break
 	}
-	if err := writeConsoleChunked(console, wrapped+"\n"); err != nil {
+	if err := writeConsoleChunked(ctx, console, wrapped+"\n"); err != nil {
 		return execResponse{Output: "", TimedOut: true}
 	}
 
@@ -170,6 +171,8 @@ func execCapture(console *Console, sub *consoleSub, wrapped, marker string, time
 	deadline := time.After(timeout)
 	for {
 		select {
+		case <-ctx.Done():
+			return execFinalize(buf.String(), marker, exitRe, true)
 		case chunk, ok := <-sub.ch:
 			if !ok {
 				return execFinalize(buf.String(), marker, exitRe, false)
